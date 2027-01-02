@@ -3,8 +3,8 @@ pipeline {
 
 
   environment {
-    JAVA_HOME    = '/usr/lib/jvm/java-17-openjdk-amd64'
-    PATH         = "/usr/lib/jvm/java-17-openjdk-amd64/bin:${env.PATH}"
+    JAVA_HOME    = '/usr/lib/jvm/java-21-openjdk-amd64'
+    PATH         = "/usr/lib/jvm/java-21-openjdk-amd64/bin:${env.PATH}"
     AWS_REGION   = 'ap-south-1'
     ECR_REGISTRY = '219818469873.dkr.ecr.ap-south-1.amazonaws.com'
     IMAGE_NAME   = "${ECR_REGISTRY}/habitapp"
