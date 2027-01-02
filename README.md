@@ -1,106 +1,115 @@
-# Habit Tracker
+# HabitApp – Java CI/CD with Jenkins, SonarQube, Docker, ECR, Helm & Argo CD on AWS EKS
 
-A self-contained Spring Boot REST API + dashboard for tracking daily/weekly habits and streaks.
-**No external database** — all data is held in memory (`ConcurrentHashMap`) for the life of the process.
+## 1. Overview
+Production-style CI/CD for a Spring Boot (Java 21) application.
+**Jenkins** handles Continuous Integration; **Argo CD** handles Continuous Deployment (GitOps).
+Jenkins never runs kubectl – it only pushes an image and commits the new tag to Git.
 
-## Tech stack
-- Java 21 (or higher — LTS)
-- Spring Boot 3.3.4 (`spring-boot-starter-web`, `spring-boot-starter-validation`)
-- Maven (packaged as an executable jar)
-- Vanilla HTML/CSS/JS dashboard (served as a static resource, no frontend build step)
+## 2. Architecture
 
-## Requirements
-- **JDK 21+** installed and set as `JAVA_HOME` (verify with `java -version`)
-- Maven 3.6+ (verify with `mvn -version`)
+    GitHub (HabitApp) --> Jenkins (EC2)
+                            |- Maven build & unit tests
+                            |- SonarQube analysis + Quality Gate
+                            |- Docker multi-stage build
+                            |- Push image --> Amazon ECR (habitapp:<build>-<git-sha>)
+                            |- Update image.tag --> GitHub (habitapp-gitops)
+                                                      |
+                              Argo CD (EKS) <---------+  watches repo, auto-sync
+                                    |
+                              Amazon EKS (Helm release, 3 replicas)
+                                    |
+                              NGINX Ingress --> AWS Load Balancer --> Users
 
-## Build
+## 3. Links
+| Item | Value |
+|---|---|
+| Application repo | https://github.com/moni15sha/HabitApp |
+| GitOps repo | https://github.com/moni15sha/habitapp-gitops |
+| Container registry | __ACCOUNT__.dkr.ecr.ap-south-1.amazonaws.com/habitapp |
+| Application URL | __APPURL__ |
+| Health endpoint | __APPURL__/actuator/health |
 
-```bash
-mvn clean package
-```
+## 4. Tech Stack
+| Layer | Tool |
+|---|---|
+| Language / Build | Java 21, Spring Boot 3, Maven |
+| CI | Jenkins Declarative Pipeline on EC2 (Ubuntu) |
+| Code quality | SonarQube with Quality Gate |
+| Container | Docker multi-stage, eclipse-temurin:21-jre-alpine, non-root |
+| Registry | Amazon ECR (immutable tags, scan on push) |
+| Packaging | Helm 3 |
+| CD / GitOps | Argo CD (auto-sync, self-heal, prune) |
+| Platform | Amazon EKS (2 x t3.medium), NGINX Ingress, metrics-server |
 
-This produces `target/habit-tracker.jar`.
+## 5. Repository Contents
+**HabitApp**
+- src/, pom.xml – Spring Boot app, unit tests, Actuator health probes
+- Dockerfile – multi-stage build, minimal JRE image, runs as UID 1000
+- .dockerignore – excludes target, .git, IDE files
+- Jenkinsfile – CI pipeline
 
-## Run
+**habitapp-gitops**
+- helm/habitapp/ – Chart.yaml, values.yaml, templates (Deployment, Service, ConfigMap, Ingress, ServiceAccount)
+- argocd/application.yaml – Argo CD Application
 
-```bash
-java -jar target/habit-tracker.jar
-```
+## 6. Jenkins Pipeline Stages
+| # | Stage | Purpose |
+|---|---|---|
+| 1 | Checkout | Pull source from GitHub |
+| 2 | Maven Build | mvn clean compile |
+| 3 | Unit Test | mvn test, JUnit report |
+| 4 | SonarQube Analysis | Static code analysis |
+| 5 | Quality Gate | Abort pipeline if gate fails |
+| 6 | Image Versioning | Tag = BUILD_NUMBER-shortGitSHA |
+| 7 | Docker Build | Multi-stage image build |
+| 8 | Push Image to ECR | Auth via EC2 IAM role (no stored AWS keys) |
+| 9 | Update Helm Configuration | New tag written to gitops values.yaml |
+| 10 | Commit Deployment Change | Commit + push; Argo CD deploys |
 
-Then open **http://localhost:8080** in your browser for the dashboard, or call the API directly.
+## 7. Kubernetes Configuration
+- Replicas: 3
+- Strategy: RollingUpdate, maxSurge 1, maxUnavailable 0 (zero downtime)
+- Readiness probe: /actuator/health/readiness
+- Liveness probe: /actuator/health/liveness
+- Resources: requests 100m CPU / 256Mi, limits 500m CPU / 512Mi
+- Config: ConfigMap (env vars) + Secret habitapp-secret (created outside Git)
+- Exposure: ClusterIP Service -> NGINX Ingress -> AWS ELB
 
-## REST API
+## 8. Security
+- Jenkins credentials (github-creds, sonar-token) stored in Jenkins Credentials, used via withCredentials – never in code.
+- ECR access via IAM instance role jenkins-ec2-role (least privilege: AmazonEC2ContainerRegistryPowerUser). Jenkins has no EKS access.
+- Kubernetes Secret created with kubectl, never committed.
+- Container runs as non-root (UID 1000), readOnlyRootFilesystem, no privilege escalation, all capabilities dropped.
+- Dedicated ServiceAccount, automountServiceAccountToken: false, no RBAC role.
+- ECR immutable tags and vulnerability scan on push.
 
-| Method | Endpoint                        | Description                          |
-|--------|----------------------------------|---------------------------------------|
-| GET    | `/api/habits`                    | List all habits                      |
-| GET    | `/api/habits/{id}`               | Get a single habit                   |
-| POST   | `/api/habits`                    | Create a habit                       |
-| PUT    | `/api/habits/{id}`               | Update a habit's name/description    |
-| DELETE | `/api/habits/{id}`               | Delete a habit                       |
-| PATCH  | `/api/habits/{id}/active`        | Activate/deactivate a habit          |
-| POST   | `/api/habits/{id}/complete`      | Mark habit complete for today (or `?date=YYYY-MM-DD`) |
-| DELETE | `/api/habits/{id}/complete`      | Unmark completion for a date         |
-| GET    | `/api/habits/{id}/stats`         | Streaks + last-7-day completion rate |
+## 9. Deployment & Rollback
+Deploy: push code -> Jenkins builds -> new tag committed to gitops repo -> Argo CD auto-syncs -> rolling update.
 
-### Example: create a habit
+Rollback (GitOps):
 
-```bash
-curl -X POST http://localhost:8080/api/habits \
-  -H "Content-Type: application/json" \
-  -d '{"name":"Drink water","description":"8 glasses a day","frequency":"DAILY"}'
-```
+    cd habitapp-gitops
+    git revert HEAD --no-edit
+    git push origin main
 
-### Example: mark it done today
+Tested: deploying a non-existent tag (broken-v999) created one failing pod while the 3 existing pods kept serving HTTP 200; git revert restored the healthy version.
 
-```bash
-curl -X POST http://localhost:8080/api/habits/1/complete
-```
+## 10. Monitoring & Troubleshooting
 
-## SonarQube code scan
+    kubectl -n habitapp get pods -o wide
+    kubectl -n habitapp top pods
+    kubectl -n habitapp logs -l app=habitapp --tail=50 --prefix
+    kubectl -n habitapp describe pod <pod>
+    kubectl -n habitapp get events --sort-by=.lastTimestamp
+    kubectl -n argocd get application habitapp
 
-### Requirements
-- A running SonarQube server (Community Edition is fine) — locally via Docker is easiest, or use SonarCloud
-- Java 21+ (same JDK used to build the project)
-- Maven 3.6+
-- A Sonar authentication token (generate from the SonarQube UI: **My Account → Security → Generate Token**)
-- Network access from your machine to the SonarQube server (default port `9000`)
+## 11. Setup Summary
+1. EC2 Ubuntu t3.large with IAM role; install Java, Maven, Docker, Jenkins, AWS CLI; SonarQube in Docker.
+2. Configure Jenkins plugins, credentials and SonarQube server; SonarQube token and webhook.
+3. Create ECR repository habitapp.
+4. eksctl create cluster; install metrics-server and ingress-nginx; create namespace and secret.
+5. Install Argo CD; apply argocd/application.yaml.
+6. Create Jenkins pipeline job from SCM and build.
 
-### 1. Start a local SonarQube server (skip if you already have one, or are using SonarCloud)
-```bash
-docker run -d --name sonarqube -p 9000:9000 sonarqube:community
-```
-Wait ~1 minute, then open http://localhost:9000 (default login `admin` / `admin`, it'll prompt you to change the password). Generate a token as noted above.
-
-### 2. Run the scan via Maven (recommended — no separate scanner install needed)
-```bash
-mvn clean verify sonar:sonar \
-  -Dsonar.host.url=http://localhost:9000 \
-  -Dsonar.token=YOUR_GENERATED_TOKEN
-```
-- `clean verify` compiles, runs tests, and generates the JaCoCo coverage report the `pom.xml` is already configured to produce.
-- `sonar:sonar` (from the `sonar-maven-plugin` already added to `pom.xml`) runs the actual analysis and uploads results to the server.
-
-### 3. Alternative: standalone `sonar-scanner` CLI
-If you'd rather not use the Maven plugin, install the [SonarScanner CLI](https://docs.sonarsource.com/sonarqube/latest/analyzing-source-code/scanners/sonarscanner/), then from the project root:
-```bash
-mvn clean verify        # still needed, to produce target/classes + jacoco.xml
-sonar-scanner -Dsonar.token=YOUR_GENERATED_TOKEN
-```
-This picks up settings from `sonar-project.properties`, already included in the project.
-
-### 4. Using SonarCloud instead of a local server
-Replace `-Dsonar.host.url` with SonarCloud's URL and add your organization key:
-```bash
-mvn clean verify sonar:sonar \
-  -Dsonar.host.url=https://sonarcloud.io \
-  -Dsonar.organization=YOUR_ORG_KEY \
-  -Dsonar.token=YOUR_SONARCLOUD_TOKEN
-```
-
-### Where results show up
-After the scan finishes, open the SonarQube/SonarCloud dashboard for project key `habit-tracker` to see bugs, code smells, vulnerabilities, and test coverage (from JaCoCo).
-
-## Notes
-- Streaks (`currentStreak`, `longestStreak`) are recalculated automatically whenever a habit is marked/unmarked complete.
-- Because storage is in-memory, restarting the app clears all data. Swapping in a real database later just means replacing `HabitRepository` with a Spring Data JPA repository — the service/controller layers don't need to change.
+## 12. Screenshots
+See the screenshots/ folder: Jenkins stages, SonarQube Quality Gate, ECR tags, GitOps commit, Argo CD Synced/Healthy, pods, rolling update, rollback, monitoring, security.
